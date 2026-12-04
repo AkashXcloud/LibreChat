@@ -1,4 +1,4 @@
-"""Starts mcp-server-akashxdb (the AkashX MCP server, unchanged) with four additions for LibreChat.
+"""Starts mcp-server-akashxdb (the AkashX MCP server, unchanged) with five additions for LibreChat.
 
 1. Concurrency: upstream tools are plain functions, which FastMCP 2.12 calls directly on the
    event loop, so one slow query (e.g. an ASK) blocks every other client. Here each sync tool
@@ -16,6 +16,13 @@
 4. Server instructions for a general database assistant, sent in the MCP initialize response.
    (LibreChat does not pass on instructions from servers with per-request headers, so
    librechat.yaml carries the same guidance as text in `serverInstructions`.)
+5. Optional per-user login (AKASHX_AUTH_MODE=google_id_token, see user_auth.py): each call
+   runs as the LibreChat user (X-AkashX-User-Email header, checked with X-MCP-Internal-Key),
+   logging in to AkashX with the user's Google ID token (stored by Cognate/Superset) instead of
+   STARROCKS_USER/PASSWORD. Fail-closed: no valid user or token means the call is refused.
+   The check is a FastMCP middleware, so it covers every tool, including tools the server
+   registers at startup from its tool registry (after this file wrapped the import-time tools).
+   Tools added later are wrapped too, so the semantic-model scope applies to them as well.
 
 An empty STARROCKS_DB means no default database; an empty STARROCKS_HOST (and no STARROCKS_URL)
 means the connection is not configured, and tool calls say so instead of failing at startup.
@@ -34,13 +41,16 @@ import json
 import time
 
 import anyio
+from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_headers
+from fastmcp.server.middleware import Middleware as FastMCPMiddleware
 from fastmcp.tools.tool import ToolResult
 from mcp.types import TextContent
 from starlette.middleware import Middleware
 
 from mcp_server_starrocks import server
 import semantic_scope
+import user_auth
 
 try:
     import sqlglot
@@ -120,23 +130,90 @@ def _wrap(name, fn):
     async def run(*args, **kwargs):
         if not CONFIGURED:
             return reply(_refusal("the AkashX connection is not configured (set AKASHX_MCP_HOST in .env)."))
-        model_id = ((get_http_headers() or {}).get(SCOPE_HEADER) or DEFAULT_MODEL).strip()
+        headers = get_http_headers(include_all=True) or {}
+        # Set by UserAuthMiddleware for this call (per-user mode); None otherwise.
+        email = user_auth.current_user() if user_auth.ENABLED else None
+        service = user_auth.ENABLED and not email and user_auth.in_service_context()
+
+        def in_thread(func, *a, **k):
+            if email:
+                return anyio.to_thread.run_sync(functools.partial(user_auth.run_as, email, func, *a, **k))
+            if service:   # username/password user: shared login, as before per-user login
+                return anyio.to_thread.run_sync(functools.partial(user_auth._run_as_service, func, *a, **k))
+            return anyio.to_thread.run_sync(functools.partial(func, *a, **k))
+
+        model_id = (headers.get(SCOPE_HEADER) or DEFAULT_MODEL).strip()
         if model_id:
             try:
-                scope = await anyio.to_thread.run_sync(semantic_scope.load_scope, model_id, server.db_client)
+                # view notes are measured with this user's login, so they are cached per user
+                scope = await in_thread(semantic_scope.load_scope, model_id, server.db_client, email or "")
             except Exception as exc:
                 return reply(_refusal(f"the semantic model could not be loaded ({exc}), so nothing can be queried."))
             blocked = _scope_error(scope, name, kwargs)
             if blocked is not None:
                 return reply(blocked)
         if is_async:
+            if email:
+                return await user_auth.run_as_async(email, fn, *args, **kwargs)
             return await fn(*args, **kwargs)
-        return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+        return await in_thread(fn, *args, **kwargs)
+    run._akx_wrapped = True
     return run
+
+
+class UserAuthMiddleware(FastMCPMiddleware):
+    """Per-user mode: check the caller and run the whole tool call as that user."""
+
+    async def on_call_tool(self, context, call_next):
+        if not user_auth.ENABLED:
+            return await call_next(context)
+        if USER_AUTH_ERRORS:
+            raise ToolError("Refused: per-user login is not configured on the MCP server; ask an administrator.")
+        try:
+            email = user_auth.user_from_headers(get_http_headers(include_all=True) or {})
+            # Get (or refresh) the token now, so a login problem is one clear message
+            # instead of an error inside every query.
+            await anyio.to_thread.run_sync(user_auth.store.get_id_token, email)
+        except user_auth.NoGoogleLogin:
+            # No Google tokens at all (username/password user): shared login, as before.
+            if user_auth.PASSWORD_USERS == "service":
+                with user_auth.use_service():
+                    return await call_next(context)
+            raise ToolError(f"Refused: {user_auth.RELOGIN_MESSAGE}") from None
+        except user_auth.UserAuthError as exc:
+            raise ToolError(f"Refused: {exc}") from None
+        except Exception as exc:   # DB / unexpected: no details that could leak secrets
+            raise ToolError(f"Refused: the user's login could not be checked ({type(exc).__name__}); "
+                            "please retry.") from None
+        with user_auth.use_user(email):
+            return await call_next(context)
+
+
+USER_AUTH_ERRORS = user_auth.config_errors()
+if USER_AUTH_ERRORS:
+    print("[user_auth] per-user login is ON but not configured: " + "; ".join(USER_AUTH_ERRORS)
+          + ". Every tool call will be refused.", flush=True)
+if user_auth.ENABLED:
+    server.mcp.add_middleware(UserAuthMiddleware())
+user_auth.install(server)
 
 
 for _name, _tool in server.mcp._tool_manager._tools.items():
     _tool.fn = _wrap(_name, _tool.fn)
+
+# mcp-server-akashxdb registers more tools later (tool registry, at startup in main()):
+# wrap those too, so they also get the worker thread and the semantic-model scope.
+_add_tool = server.mcp._tool_manager.add_tool
+
+
+def _add_wrapped_tool(tool):
+    fn = getattr(tool, "fn", None)
+    if callable(fn) and not getattr(fn, "_akx_wrapped", False):
+        tool.fn = _wrap(getattr(tool, "name", "?"), fn)
+    return _add_tool(tool)
+
+
+server.mcp._tool_manager.add_tool = _add_wrapped_tool
 
 
 class AuditMiddleware:
@@ -187,6 +264,7 @@ class AuditMiddleware:
             rec = {"ts": started, "secs": round((done[0] if done else time.time()) - started, 3),
                    "message_id": headers.get("x-librechat-message-id"),
                    "semantic_model_id": (headers.get(SCOPE_HEADER) or DEFAULT_MODEL) or None,
+                   "user_email": headers.get(user_auth.EMAIL_HEADER) if user_auth.ENABLED else None,
                    "tool": params.get("name"), "arguments": params.get("arguments"),
                    "result": b"".join(out).decode("utf-8", "replace")[:50000]}
             with open(LOG, "a", encoding="utf-8") as fh:

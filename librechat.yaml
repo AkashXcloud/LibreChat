@@ -303,6 +303,15 @@ mcpServers:
     # http://akashxdb-mcp:8000/mcp and COMPOSE_PROFILES=local-db-mcp in .env. Write the URL itself,
     # not a ${VARIABLE}: LibreChat checks allowedDomains before it resolves variables.
     url: https://mcp-server.tesla-stg.azure.akashx.ai/mcp
+    # Per-user AkashX login (mcp-servers/akashxdb/user_auth.py): only with the local akashxdb-mcp
+    # container (url above) and AKASHX_AUTH_MODE=google_id_token in .env, uncomment these headers.
+    # The MCP server then logs in to AkashX as the LibreChat user (Google ID token). Note: with
+    # per-request headers LibreChat opens one connection per user. Never send X-MCP-Internal-Key
+    # to a server outside our network (e.g. the staging url).
+    # headers:
+    #   X-LibreChat-Message-Id: '{{LIBRECHAT_BODY_MESSAGEID}}'
+    #   X-AkashX-User-Email: '{{LIBRECHAT_USER_EMAIL}}'
+    #   X-MCP-Internal-Key: '${MCP_INTERNAL_API_KEY}'
     # no per-request headers, so LibreChat keeps one shared connection (refresh and status indicators)
     # added to the context of agents that use these tools, whichever server the url points to
     serverInstructions: |

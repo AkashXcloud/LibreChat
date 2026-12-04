@@ -281,3 +281,48 @@ python -m pytest mcp-servers/tests -q                            # no hard-coded
 | One portal user cannot sign in | An email/password account with the same email exists; LibreChat blocks it to prevent account takeover. Remove that account |
 
 After any `.env` change: `docker compose up -d --force-recreate`.
+
+## 7. Per-user AkashX login with Google (optional)
+
+By default the AkashX MCP server queries AkashX with one shared login (`AKASHX_MCP_USER`). With
+per-user login, a user who signed in to the portal with Google queries AkashX with their own
+account (the Google ID token is the password), so they only see what their AkashX user may see.
+Users who log in with a username and password are refused (they must log in with Google). It needs the authentication service and the portal
+(Superset) with Google token forwarding.
+
+Add to `.env`:
+
+```dotenv
+# "service" (default) = shared login; "google_id_token" = each user's own login
+AKASHX_AUTH_MODE=google_id_token
+# shared key LibreChat sends to the AkashX MCP server; set it only here (openssl rand -hex 32)
+MCP_INTERNAL_API_KEY=
+# authentication service address as seen from the akashxdb-mcp container (refreshes expired
+# Google tokens); an internal address, never the public one
+AUTH_SERVER_INTERNAL_URL=http://host.docker.internal:3002
+# same value as GOOGLE_TOKEN_ENC_KEY in the authentication service and the portal
+GOOGLE_TOKEN_ENC_KEY=
+# same value as INTERNAL_API_KEY in the authentication service
+INTERNAL_API_KEY=
+```
+
+| Variable | Purpose | Must match |
+|---|---|---|
+| `AKASHX_AUTH_MODE` | Turns per-user login on (`google_id_token`) or off (`service`, the default) | – |
+| `MCP_INTERNAL_API_KEY` | Proves a request comes from LibreChat, so nobody else can act as a user | Generated here; Compose gives it to both LibreChat and the MCP server |
+| `AUTH_SERVER_INTERNAL_URL` | Where the MCP server refreshes a user's Google ID token (it expires after about an hour) | The authentication service's internal address |
+| `GOOGLE_TOKEN_ENC_KEY` | Decrypts the users' Google tokens that the portal stores (`cognate_user_google_tokens`) | Authentication service and portal |
+| `INTERNAL_API_KEY` | Lets the MCP server call the authentication service's token refresh | Authentication service |
+
+Optional settings (the defaults are the safe choice):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AKASHX_PASSWORD_USERS` | `refuse` | Users without a Google login are refused. `service` lets them use the shared `AKASHX_MCP_USER` login instead, which may see more than their own account; use it only with a read-only shared user |
+| `AKASHX_DB_SSL_CA` | empty | Path (inside the container) to the CA that signed AkashX's TLS certificate; turns on certificate verification |
+| `AKASHX_DB_REQUIRE_TLS` | `false` | `true` = never send the Google token without TLS (recommended in production) |
+
+Generate each key once per environment and keep it out of git. After a change:
+`docker compose up -d --force-recreate akashxdb-mcp api`, then check that
+`docker logs akashxdb-mcp 2>&1 | grep user_auth` shows "per-user AkashX login enabled" (a
+"not configured" message names the missing variable).

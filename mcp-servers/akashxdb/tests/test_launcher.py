@@ -8,16 +8,10 @@ Postgres or network is used.
 """
 import asyncio
 import os
-import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-os.environ["STARROCKS_HOST"] = "akashx.invalid"   # configured, never contacted
-os.environ["STARROCKS_DB"] = ""                    # empty means no default database
-os.environ["SEMANTIC_MODEL_ID"] = ""               # the default: no semantic model
-os.environ.pop("MCP_AUDIT_LOG", None)
+# the test environment (STARROCKS_HOST etc.) is set in conftest.py
 
 import audit_launcher as launcher  # noqa: E402
 import semantic_scope  # noqa: E402
@@ -44,7 +38,7 @@ def run(coro):
 def headers(monkeypatch):
     """Request headers seen by the wrapper (empty by default)."""
     current = {}
-    monkeypatch.setattr(launcher, "get_http_headers", lambda: current)
+    monkeypatch.setattr(launcher, "get_http_headers", lambda include_all=False: current)
     return current
 
 
@@ -86,7 +80,7 @@ def test_not_configured_connection_is_refused(headers, monkeypatch):
 def test_configured_model_that_cannot_load_refuses(headers, monkeypatch):
     monkeypatch.setattr(launcher, "DEFAULT_MODEL", "7")
 
-    def boom(model_id, client):
+    def boom(model_id, client, user=""):
         raise RuntimeError("SEMANTIC_MODEL_DSN is not set")
 
     monkeypatch.setattr(launcher.semantic_scope, "load_scope", boom)
@@ -100,7 +94,7 @@ def test_configured_model_that_cannot_load_refuses(headers, monkeypatch):
 
 def test_header_selects_a_model_per_request(headers, monkeypatch):
     seen = []
-    monkeypatch.setattr(launcher.semantic_scope, "load_scope", lambda mid, client: seen.append(mid) or make_scope())
+    monkeypatch.setattr(launcher.semantic_scope, "load_scope", lambda mid, client, user="": seen.append(mid) or make_scope())
     headers["x-semantic-model-id"] = "7"
 
     def read_query(query: str) -> str:
