@@ -287,7 +287,7 @@ After any `.env` change: `docker compose up -d --force-recreate`.
 By default the AkashX MCP server queries AkashX with one shared login (`AKASHX_MCP_USER`). With
 per-user login, a user who signed in to the portal with Google queries AkashX with their own
 account (the Google ID token is the password), so they only see what their AkashX user may see.
-Username/password users keep the shared login. It needs the authentication service and the portal
+Users who log in with a username and password are refused (they must log in with Google). It needs the authentication service and the portal
 (Superset) with Google token forwarding.
 
 Add to `.env`:
@@ -313,6 +313,14 @@ INTERNAL_API_KEY=
 | `AUTH_SERVER_INTERNAL_URL` | Where the MCP server refreshes a user's Google ID token (it expires after about an hour) | The authentication service's internal address |
 | `GOOGLE_TOKEN_ENC_KEY` | Decrypts the users' Google tokens that the portal stores (`cognate_user_google_tokens`) | Authentication service and portal |
 | `INTERNAL_API_KEY` | Lets the MCP server call the authentication service's token refresh | Authentication service |
+
+Optional settings (the defaults are the safe choice):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AKASHX_PASSWORD_USERS` | `refuse` | Users without a Google login are refused. `service` lets them use the shared `AKASHX_MCP_USER` login instead, which may see more than their own account; use it only with a read-only shared user |
+| `AKASHX_DB_SSL_CA` | empty | Path (inside the container) to the CA that signed AkashX's TLS certificate; turns on certificate verification |
+| `AKASHX_DB_REQUIRE_TLS` | `false` | `true` = never send the Google token without TLS (recommended in production) |
 
 Generate each key once per environment and keep it out of git. After a change:
 `docker compose up -d --force-recreate akashxdb-mcp api`, then check that

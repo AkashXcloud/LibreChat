@@ -172,17 +172,26 @@ class _Rows:
         return [dict(zip(res.column_names or [], r)) for r in res.rows or []]
 
 
-_cache: dict[str, tuple[float, Scope]] = {}
+_cache: dict[tuple[str, str], tuple[float, Scope]] = {}
 _lock = threading.Lock()
 
 
-def load_scope(model_id: str, db_client: Any) -> Scope:
-    """The semantic model with its guard and view notes, cached for TTL_SECONDS. Raises on failure."""
+def load_scope(model_id: str, db_client: Any, user: str = "") -> Scope:
+    """The semantic model with its guard and view notes, cached for TTL_SECONDS. Raises on failure.
+
+    The view notes (row counts, measured status) are queried with the caller's AkashX login, so
+    with per-user login they can differ per user: the cache is kept per `user` ("" = the shared
+    service login), and one user's notes are never shown to another.
+    """
     model_id = str(model_id).strip()
+    key = (user or "", model_id)
     with _lock:
-        hit = _cache.get(model_id)
-        if hit and time.time() - hit[0] < TTL_SECONDS:
+        now = time.time()
+        hit = _cache.get(key)
+        if hit and now - hit[0] < TTL_SECONDS:
             return hit[1]
+        for k in [k for k, (t, _) in _cache.items() if now - t >= TTL_SECONDS]:   # drop expired entries
+            del _cache[k]
         name, text = _fetch_definition(model_id)
         model = SemanticModel.parse(text)
         notes: dict = {}
@@ -198,7 +207,7 @@ def load_scope(model_id: str, db_client: Any) -> Scope:
                 if contract.note:
                     notes[e.name] = contract.note
         scope = Scope(model_id, name, model, notes)
-        _cache[model_id] = (time.time(), scope)
+        _cache[key] = (time.time(), scope)
         logger.info("[semantic_scope] model %s '%s': %d entities, %d view notes",
                     model_id, name, len(model.entities), len(notes))
         return scope

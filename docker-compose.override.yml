@@ -355,6 +355,11 @@ services:
       - AUTH_SERVER_INTERNAL_URL=${AUTH_SERVER_INTERNAL_URL:-http://host.docker.internal:3002}
       - GOOGLE_TOKEN_ENC_KEY=${GOOGLE_TOKEN_ENC_KEY:-}
       - INTERNAL_API_KEY=${INTERNAL_API_KEY:-}
+      # optional: refuse (default) or service for users without a Google login
+      - AKASHX_PASSWORD_USERS=${AKASHX_PASSWORD_USERS:-refuse}
+      # optional TLS to AkashX for the Google token (the CA file must be mounted into the container)
+      - AKASHX_DB_SSL_CA=${AKASHX_DB_SSL_CA:-}
+      - AKASHX_DB_REQUIRE_TLS=${AKASHX_DB_REQUIRE_TLS:-}
       
       - MCP_AUDIT_LOG=${AKASHX_MCP_AUDIT_LOG-/audit/logs/mcp_audit.jsonl}
       - STARROCKS_HOST=${AKASHX_MCP_HOST:-}

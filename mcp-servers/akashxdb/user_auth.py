@@ -17,8 +17,13 @@ LibreChat user instead of the shared STARROCKS_USER from .env:
      plugin (same packet as Shabu's login_as_user_check.py).
 
 Fail-closed: in this mode a call without a valid user identity, or without a
-usable token, is refused; it never falls back to the shared .env login.
+usable token, is refused; it never falls back to the shared .env login (users with no
+Google login at all may use it only with AKASHX_PASSWORD_USERS=service).
 Token values are never logged.
+
+The ID token is a bearer credential, so it should travel over TLS: set AKASHX_DB_SSL_CA
+to verify AkashX's certificate, and AKASHX_DB_REQUIRE_TLS=true to never send the token
+over an unencrypted connection.
 """
 from __future__ import annotations
 
@@ -66,11 +71,13 @@ class NoGoogleLogin(GoogleReloginRequired):
 
 
 # Users with NO stored Google tokens (username/password users):
-#   "service" (default) = use the shared STARROCKS_USER login, as before per-user login existed
-#   "refuse"            = refuse (every user must log in with Google)
+#   "refuse" (default) = refuse (every user must log in with Google)
+#   "service"          = use the shared STARROCKS_USER login, as before per-user login existed.
+#                        That login may see more than the user's own account would, so only
+#                        choose it on purpose (ideally with a read-only STARROCKS_USER).
 # Google users whose stored token is unusable are always refused ("log in again"), never
 # moved to the shared login, so they cannot see more than their own account allows.
-PASSWORD_USERS = os.getenv("AKASHX_PASSWORD_USERS", "service").strip().lower()
+PASSWORD_USERS = os.getenv("AKASHX_PASSWORD_USERS", "refuse").strip().lower() or "refuse"
 
 
 RELOGIN_MESSAGE = ("your Google login has expired or is missing. Please log out and log in to "
@@ -100,7 +107,43 @@ def config_errors() -> list[str]:
         errors.append("AKASHX_PASSWORD_USERS must be 'service' or 'refuse'")
     if _env("AKASHX_DB_USER_FORMAT", "email") not in ("email", "local_part"):
         errors.append("AKASHX_DB_USER_FORMAT must be 'email' or 'local_part'")
+    ca = _env("AKASHX_DB_SSL_CA")
+    if ca and not os.path.isfile(ca):
+        errors.append(f"AKASHX_DB_SSL_CA file not found: {ca}")
+    for name in ("AKASHX_DB_REQUIRE_TLS", "AKASHX_DB_SSL_VERIFY_IDENTITY"):
+        if _env(name).lower() not in ("", *_TRUE, *_FALSE):
+            errors.append(f"{name} must be true or false")
     return errors
+
+
+_TRUE, _FALSE = ("1", "true", "yes", "on"), ("0", "false", "no", "off")
+
+
+def _flag(name: str, default: bool) -> bool:
+    value = _env(name).lower()
+    return default if not value else value in _TRUE
+
+
+def require_tls() -> bool:
+    """Never send the ID token over an unencrypted connection (AKASHX_DB_REQUIRE_TLS)."""
+    return _flag("AKASHX_DB_REQUIRE_TLS", False)
+
+
+def tls_params() -> dict:
+    """mysql.connector TLS options for the per-user connections.
+
+    By default mysql.connector already encrypts when AkashX offers TLS, but without checking
+    the certificate. AKASHX_DB_SSL_CA turns on certificate (and host name) verification;
+    AKASHX_DB_REQUIRE_TLS=true refuses to log in at all without TLS.
+    """
+    params: dict = {}
+    ca = _env("AKASHX_DB_SSL_CA")
+    if ca:
+        params.update(ssl_ca=ca, ssl_verify_cert=True,
+                      ssl_verify_identity=_flag("AKASHX_DB_SSL_VERIFY_IDENTITY", True))
+    if require_tls():
+        params["ssl_disabled"] = False
+    return params
 
 
 # ---- token encryption (same format as Superset's google_tokens.py and gtok) ------------------
@@ -467,9 +510,13 @@ def register_oidc_plugin() -> None:
 
         @property
         def requires_ssl(self) -> bool:
-            return False
+            return require_tls()
 
         def auth_response(self, auth_data: bytes, **kwargs: Any) -> Optional[bytes]:
+            # The token is a bearer credential: with AKASHX_DB_REQUIRE_TLS it is never sent in clear.
+            if self.requires_ssl and not getattr(self, "_ssl_enabled", False):
+                raise UserAuthError("AkashX did not offer TLS, so the Google token was not sent "
+                                    "(AKASHX_DB_REQUIRE_TLS=true).")
             return oidc_auth_packet(self._password)
 
         def auth_switch_response(self, sock: Any, auth_data: bytes, **kwargs: Any) -> bytes:
@@ -491,6 +538,7 @@ def connect_as(email: str, base_params: dict):
     params = {k: v for k, v in base_params.items()
               if k in ("host", "port", "database", "connection_timeout", "charset", "collation")}
     params.update(user=db_username(email), password=token, use_pure=True)  # custom plugins need pure mode
+    params.update(tls_params())
     try:
         return mysql.connector.connect(**params)
     except mysql.connector.Error as exc:
@@ -597,5 +645,8 @@ def install(server_module: Any) -> None:
     if hasattr(server_module, "start_connection_health_checker"):
         server_module.start_connection_health_checker = lambda *a, **k: logger.info(
             "[user_auth] connection health checker disabled in per-user mode")
-    logger.info("[user_auth] per-user AkashX login enabled (username format: %s, AkashX %s:%s)",
-                _env("AKASHX_DB_USER_FORMAT", "email"), base["host"], base["port"])
+    tls = ("required" if require_tls() else "if offered") + (
+        ", certificate verified" if _env("AKASHX_DB_SSL_CA") else ", certificate not verified")
+    logger.info("[user_auth] per-user AkashX login enabled (username format: %s, AkashX %s:%s, TLS %s, "
+                "password users: %s)", _env("AKASHX_DB_USER_FORMAT", "email"), base["host"], base["port"],
+                tls, PASSWORD_USERS)

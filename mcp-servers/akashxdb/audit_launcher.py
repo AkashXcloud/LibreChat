@@ -145,7 +145,8 @@ def _wrap(name, fn):
         model_id = (headers.get(SCOPE_HEADER) or DEFAULT_MODEL).strip()
         if model_id:
             try:
-                scope = await in_thread(semantic_scope.load_scope, model_id, server.db_client)
+                # view notes are measured with this user's login, so they are cached per user
+                scope = await in_thread(semantic_scope.load_scope, model_id, server.db_client, email or "")
             except Exception as exc:
                 return reply(_refusal(f"the semantic model could not be loaded ({exc}), so nothing can be queried."))
             blocked = _scope_error(scope, name, kwargs)
